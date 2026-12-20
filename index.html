@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RoomChat Voice Recorder</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:24px;background:#edf5f5;color:#172b3a;font:16px system-ui,sans-serif;min-height:100vh;display:grid;place-items:center}main{width:min(100%,420px);background:white;border:1px solid #dae5e5;border-radius:24px;padding:32px 25px;text-align:center;box-shadow:0 12px 40px #193b4310}h1{font-size:24px;margin:0 0 8px}p{color:#5d6c74;font-size:14px;line-height:1.5}button{font:inherit;cursor:pointer}button:disabled{cursor:default;opacity:.55}.mic{display:grid;place-items:center;margin:26px auto 15px;width:104px;height:104px;border:0;border-radius:50%;background:#087b76;color:white;touch-action:none;user-select:none;-webkit-touch-callout:none;box-shadow:0 8px 16px #087b762a}.mic.recording{background:#ba2c3a;box-shadow:0 0 0 8px #ba2c3a20}.mic svg{width:46px;height:46px;pointer-events:none}#status{min-height:44px;font-weight:650;color:#087b76;font-variant-numeric:tabular-nums}#status.recording{color:#ba2c3a}a,.secondary{color:#087b76;font-weight:650;font-size:14px}.secondary{background:#eaf4f3;border:0;border-radius:10px;padding:10px 16px}audio{width:100%;max-width:100%;margin:10px 0}.actions{display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap}[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>RoomChat voice recorder</h1>
+<p id="intro">Hold the microphone to record. Release to send your voice note back to RoomChat.</p>
+<button class="mic" id="mic" type="button" aria-label="Hold to record, release to send" title="Hold to record, release to send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></svg></button>
+<p>Maximum 60 seconds · 2 MB</p>
+<p id="status" role="status" aria-live="polite">Ready to record</p>
+<div id="saved" hidden><audio id="audio" controls preload="metadata"></audio><a id="download">Download audio</a></div>
+<div class="actions"><button id="cancel" class="secondary" type="button" hidden>Cancel recording</button><button id="close" class="secondary" type="button">Close</button></div>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const MAX=2*1024*1024;
+const VOICE_MAX_SECONDS=60;
+const voiceTypes=['audio/webm','audio/ogg','audio/mp4','audio/mpeg','audio/wav','audio/aac'];
+const voiceExtensions={'audio/webm':'webm','audio/ogg':'ogg','audio/mp4':'m4a','audio/mpeg':'mp3','audio/wav':'wav','audio/aac':'aac'};
+function normalizedAudioMime(type='',filename=''){
+  let mime=String(type).split(';')[0].trim().toLowerCase();
+  mime=({'audio/x-wav':'audio/wav','audio/wave':'audio/wav','audio/vnd.wave':'audio/wav','audio/x-m4a':'audio/mp4','audio/m4a':'audio/mp4','audio/mp3':'audio/mpeg','audio/x-mp3':'audio/mpeg','audio/x-aac':'audio/aac','application/ogg':'audio/ogg'})[mime]||mime;
+  if(voiceTypes.includes(mime))return mime;
+  if(mime&&mime!=='application/octet-stream')return '';
+  const ext=String(filename).toLowerCase().split('.').pop();
+  return ({webm:'audio/webm',ogg:'audio/ogg',oga:'audio/ogg',opus:'audio/ogg',m4a:'audio/mp4',mp4:'audio/mp4',mp3:'audio/mpeg',wav:'audio/wav',aac:'audio/aac'})[ext]||'';
+}
+function microphoneAvailable(){
+  try{
+    const policy=document.permissionsPolicy||document.featurePolicy;
+    if(policy&&typeof policy.allowsFeature==='function'&&!policy.allowsFeature('microphone'))return false;
+  }catch(_){}
+  return Boolean(window.isSecureContext&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&typeof MediaRecorder==='function');
+}
+function stopVoiceTracks(stream){if(stream)for(const track of stream.getTracks())try{track.stop();}catch(_){}}
+function makeVoiceRecorder(options){
+  let active=null;
+  const {onState,onClip,onError,canStart}=options;
+  function finish(s,send,error=''){
+    if(active!==s)return;
+    active=null;clearInterval(s.tick);clearTimeout(s.limit);clearTimeout(s.finishTimer);
+    stopVoiceTracks(s.stream);
+    onState('idle',0);
+    if(error){onError(error);return;}
+    if(!send)return;
+    if(!s.chunks.length||s.elapsed<200){onError('Hold the microphone a little longer to record.');return;}
+    const mime=normalizedAudioMime(s.recorder.mimeType||s.chunks[0].type);
+    if(!mime){onError('This browser recorded an unsupported audio format.');return;}
+    const blob=new Blob(s.chunks,{type:mime});
+    if(!blob.size||blob.size>MAX){onError('Voice note must be 2 MB or smaller.');return;}
+    onClip(blob);
+  }
+  function stop(send){
+    const s=active;if(!s)return;
+    if(s.stopping){if(!send)s.send=false;return;}
+    s.stopping=true;s.send=Boolean(send);clearInterval(s.tick);clearTimeout(s.limit);
+    if(!s.recorder){finish(s,false);return;}
+    s.elapsed=Math.min(Date.now()-s.started,VOICE_MAX_SECONDS*1000);
+    try{
+      onState('finishing',s.elapsed);
+      if(s.recorder.state!=='inactive')s.recorder.stop();
+      s.finishTimer=setTimeout(()=>finish(s,false,'Recording could not be completed. Try again.'),5000);
+    }catch(_){finish(s,false,'Recording could not be completed. Try again.');}
+  }
+  async function start(){
+    if(active||!canStart())return;
+    if(!microphoneAvailable()){onError('Microphone access is unavailable in this page.');return;}
+    const s={stream:null,recorder:null,chunks:[],bytes:0,started:0,elapsed:0,stopping:false,send:false};
+    active=s;onState('requesting',0);
+    try{
+      const stream=await navigator.mediaDevices.getUserMedia({audio:true,video:false});
+      if(active!==s){stopVoiceTracks(stream);return;}
+      s.stream=stream;
+      const candidates=['audio/mp4','audio/webm;codecs=opus','audio/ogg;codecs=opus','audio/webm','audio/ogg'];
+      const chosen=candidates.find(m=>typeof MediaRecorder.isTypeSupported==='function'&&MediaRecorder.isTypeSupported(m));
+      try{s.recorder=new MediaRecorder(stream,chosen?{mimeType:chosen,audioBitsPerSecond:48000}:{audioBitsPerSecond:48000});}
+      catch(_){s.recorder=new MediaRecorder(stream);}
+      s.recorder.ondataavailable=e=>{
+        if(active!==s||!e.data||!e.data.size)return;
+        s.bytes+=e.data.size;
+        if(s.bytes>MAX){s.send=false;stop(false);finish(s,false,'Voice note is larger than 2 MB. Try a shorter recording.');return;}
+        s.chunks.push(e.data);
+      };
+      s.recorder.onstop=()=>finish(s,s.send);
+      s.recorder.onerror=()=>{stop(false);finish(s,false,'The microphone recording failed.');};
+      s.started=Date.now();s.recorder.start(250);onState('recording',0);
+      s.tick=setInterval(()=>{if(active===s&&!s.stopping)onState('recording',Date.now()-s.started);},200);
+      s.limit=setTimeout(()=>{if(active===s)stop(true);},VOICE_MAX_SECONDS*1000);
+    }catch(error){
+      if(active!==s)return;
+      const denied=error&&['NotAllowedError','SecurityError','NotFoundError','NotReadableError'].includes(error.name);
+      finish(s,false,denied?'Microphone access is unavailable. Check browser permission or use the external recorder/audio upload.':'Voice recording is unavailable in this browser.');
+    }
+  }
+  return {start,release:()=>stop(true),cancel:()=>stop(false),isActive:()=>Boolean(active)};
+}
+// Mouse, touch, pen and keyboard all use the same start/release state machine.
+function bindVoiceHold(button,begin,recorder){
+  let pointer=null,keyboard=false;
+  button.addEventListener('pointerdown',e=>{
+    if(e.button!==0||pointer!==null||keyboard)return;
+    e.preventDefault();pointer=e.pointerId;try{button.setPointerCapture(pointer);}catch(_){}begin();
+  });
+  button.addEventListener('pointerup',e=>{
+    if(pointer!==e.pointerId)return;e.preventDefault();pointer=null;recorder.release();
+  });
+  const cancelPointer=e=>{if(pointer===e.pointerId){pointer=null;recorder.cancel();}};
+  button.addEventListener('pointercancel',cancelPointer);
+  button.addEventListener('lostpointercapture',cancelPointer);
+  button.addEventListener('keydown',e=>{
+    if((e.key===' '||e.key==='Enter')&&!keyboard&&pointer===null){e.preventDefault();if(!e.repeat){keyboard=true;begin();}}
+  });
+  button.addEventListener('keyup',e=>{if(keyboard&&(e.key===' '||e.key==='Enter')){e.preventDefault();keyboard=false;recorder.release();}});
+  button.addEventListener('contextmenu',e=>e.preventDefault());
+  button.addEventListener('blur',()=>{if(keyboard){keyboard=false;recorder.cancel();}});
+  window.addEventListener('keydown',e=>{if(e.key==='Escape'){pointer=null;keyboard=false;recorder.cancel();}});
+  window.addEventListener('pagehide',()=>recorder.cancel());
+  document.addEventListener('visibilitychange',()=>{if(document.hidden){pointer=null;keyboard=false;recorder.cancel();}});
+}
+function voiceClock(ms){const seconds=Math.floor(Math.max(0,ms)/1000);return String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');}
+
+function parentConnection(){
+  try{
+    const args=new URLSearchParams(location.hash.slice(1)),token=args.get('rcToken'),origin=args.get('parentOrigin');
+    const url=new URL(origin),host=url.hostname;
+    if(!window.opener||!/^[a-f0-9]{32}$/.test(token||'')||url.origin!==origin||url.protocol!=='https:'||!(host==='script.google.com'||host==='script.googleusercontent.com'||host.endsWith('-script.googleusercontent.com')||host.endsWith('.script.googleusercontent.com')))return null;
+    return {token,origin,opener:window.opener};
+  }catch(_){return null;}
+}
+const connection=parentConnection();
+if(!connection)$('intro').textContent='Hold the microphone to record. Release to finish, then download the audio file and upload it in RoomChat.';
+let savedUrl='',waiting=false,complete=false,ackTimer;
+function status(message,recording=false){$('status').textContent=message;$('status').classList.toggle('recording',recording);}
+function clearSaved(){
+  if(savedUrl){$('audio').pause();$('audio').removeAttribute('src');$('audio').load();URL.revokeObjectURL(savedUrl);savedUrl='';}
+  $('saved').hidden=true;$('download').removeAttribute('href');
+}
+function saveClip(blob){
+  clearSaved();savedUrl=URL.createObjectURL(blob);$('audio').src=savedUrl;$('download').href=savedUrl;$('download').download='roomchat-voice.'+voiceExtensions[blob.type];$('saved').hidden=false;
+  if(!connection){status('Recording ready. Download and upload it in RoomChat.');return;}
+  waiting=true;$('mic').disabled=true;status('Sending voice note to RoomChat…');
+  try{connection.opener.postMessage({type:'roomchat-voice',token:connection.token,blob},connection.origin);}
+  catch(_){waiting=false;$('mic').disabled=false;status('Could not reach RoomChat. Download and upload the recording.');return;}
+  ackTimer=setTimeout(()=>{waiting=false;$('mic').disabled=false;status('No confirmation from RoomChat. Check the chat before uploading the audio again.');},60000);
+}
+window.addEventListener('message',event=>{
+  const data=event.data;
+  if(!connection||complete||event.source!==connection.opener||event.origin!==connection.origin||!data||data.type!=='roomchat-voice-result'||data.token!==connection.token)return;
+  clearTimeout(ackTimer);waiting=false;
+  if(data.ok){complete=true;$('mic').disabled=true;status('Voice note sent successfully.');$('close').textContent='Return to chat';$('saved').hidden=true;clearSaved();}
+  else{$('mic').disabled=false;status(String(data.message||'Unable to send. Check RoomChat or download the recording.'));}
+});
+const recorder=makeVoiceRecorder({
+  canStart:()=>!waiting&&!complete,
+  onState:(state,ms)=>{
+    $('mic').classList.toggle('recording',state==='recording');$('cancel').hidden=state==='idle';
+    if(state==='requesting')status('Allow microphone access. If you release, hold again after granting permission.');
+    else if(state==='recording')status('Recording '+voiceClock(ms)+' / 01:00',true);
+    else if(state==='finishing')status('Finishing voice note…');
+    else status('Ready to record');
+  },
+  onClip:saveClip,
+  onError:message=>status(message)
+});
+bindVoiceHold($('mic'),()=>void recorder.start(),recorder);
+$('cancel').onclick=()=>{recorder.cancel();status('Recording cancelled.');};
+$('close').onclick=()=>{recorder.cancel();window.close();};
+window.addEventListener('pagehide',()=>{clearTimeout(ackTimer);clearSaved();});
+</script>
+</body>
+</html>
